@@ -1,4 +1,4 @@
-name: Build tahoortub APK
+name: Build APKs from zips
 on: [workflow_dispatch, push]
 
 jobs:
@@ -7,57 +7,73 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Locate project
-        run: |
-          S=$(find . -maxdepth 4 \( -name settings.gradle -o -name settings.gradle.kts \) -not -path "./.git/*" | head -1)
-          if [ -z "$S" ]; then
-            ZIP=$(find . -name "*.zip" -not -path "./.git/*" | head -1)
-            [ -n "$ZIP" ] || { echo "No project and no zip found"; exit 1; }
-            echo "Unzipping $ZIP"
-            mkdir -p proj
-            unzip -o -q "$ZIP" -d proj
-            S=$(find proj -maxdepth 4 \( -name settings.gradle -o -name settings.gradle.kts \) | head -1)
-          fi
-          [ -n "$S" ] || { echo "No settings.gradle found"; exit 1; }
-          echo "PROJ_DIR=$(dirname "$S")" >> "$GITHUB_ENV"
-          echo "Project root: $(dirname "$S")"
-
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
 
-      - name: Install Android SDK packages
-        run: |
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0"
-          echo "sdk.dir=$ANDROID_HOME" > "$PROJ_DIR/local.properties"
-
       - uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: 8.11.1
 
-      - name: Build
+      - name: Build every zip into an APK
         shell: bash
-        working-directory: ${{ env.PROJ_DIR }}
         run: |
-          gradle :app:assembleDebug --console=plain --stacktrace 2>&1 | tee build.log
+          set +e
+          SDKM=$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager
+          yes | $SDKM --licenses > /dev/null 2>&1
+          mkdir -p "$GITHUB_WORKSPACE/out" "$GITHUB_WORKSPACE/logs"
+          FAILED=0
 
-      - name: Show errors
-        if: failure()
-        working-directory: ${{ env.PROJ_DIR }}
-        run: |
-          grep -nE "^e: |error:|What went wrong|Caused by|Could not|not found" -A3 build.log | head -80
+          mapfile -t ZIPS < <(find . -name "*.zip" -not -path "./.git/*" -not -path "./out/*")
+          [ ${#ZIPS[@]} -gt 0 ] || { echo "No zip files found"; exit 1; }
 
-      - name: Name the APK
-        working-directory: ${{ env.PROJ_DIR }}
-        run: |
-          mkdir -p out
-          cp app/build/outputs/apk/debug/*.apk out/tahoortub.apk
+          for ZIP in "${ZIPS[@]}"; do
+            NAME=$(basename "$ZIP" .zip | tr ' ' '_')
+            echo "::group::$NAME"
+            D="$GITHUB_WORKSPACE/proj/$NAME"
+            mkdir -p "$D"
+            unzip -o -q "$ZIP" -d "$D"
 
-      - name: Upload APK
+            S=$(find "$D" -maxdepth 4 \( -name settings.gradle -o -name settings.gradle.kts \) | head -1)
+            if [ -z "$S" ]; then echo "No settings.gradle in $ZIP"; FAILED=1; echo "::endgroup::"; continue; fi
+            P=$(dirname "$S")
+
+            # install the SDK platform the project asks for
+            SDK=$(grep -rhoE "compileSdk(Version)?[ =(]+[0-9]+" "$P"/app/build.gradle* 2>/dev/null | grep -oE "[0-9]+" | head -1)
+            SDK=${SDK:-35}
+            $SDKM "platforms;android-$SDK" "build-tools;$SDK.0.0" > /dev/null 2>&1 \
+              || $SDKM "platforms;android-$SDK" "build-tools;34.0.0" > /dev/null
+            echo "sdk.dir=$ANDROID_HOME" > "$P/local.properties"
+
+            cd "$P"
+            if [ -f gradlew ]; then chmod +x gradlew; G=./gradlew; else G=gradle; fi
+            $G :app:assembleDebug --console=plain --stacktrace > "$GITHUB_WORKSPACE/logs/$NAME.log" 2>&1
+            RC=$?
+            if [ $RC -eq 0 ]; then
+              cp app/build/outputs/apk/debug/*.apk "$GITHUB_WORKSPACE/out/$NAME.apk" && echo "OK: $NAME.apk"
+            else
+              echo "FAILED: $NAME"
+              grep -nE "^e: |error:|What went wrong|Caused by|Could not|not found" -A3 "$GITHUB_WORKSPACE/logs/$NAME.log" | head -60
+              FAILED=1
+            fi
+            cd "$GITHUB_WORKSPACE"
+            echo "::endgroup::"
+          done
+          exit $FAILED
+
+      - name: Upload APKs
+        if: always()
         uses: actions/upload-artifact@v5
         with:
-          name: tahoortub
-          path: ${{ env.PROJ_DIR }}/out/tahoortub.apk
-          if-no-files-found: error
+          name: apks
+          path: out/*.apk
+          if-no-files-found: warn
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: logs
+          path: logs/*.log
+          if-no-files-found: ignore
