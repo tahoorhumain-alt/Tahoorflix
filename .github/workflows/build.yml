@@ -14,8 +14,7 @@ jobs:
           [ -n "$ZIP" ] || { echo "No zip found"; exit 1; }
           mkdir -p proj
           unzip -o -q "$ZIP" -d proj
-          # Locate the real Gradle project root
-          SETTINGS=$(find proj -maxdepth 3 \( -name settings.gradle -o -name settings.gradle.kts \) -not -path "*/node_modules/*" | head -1)
+          SETTINGS=$(find proj -maxdepth 3 \( -name settings.gradle -o -name settings.gradle.kts \) | head -1)
           [ -n "$SETTINGS" ] || { echo "No settings.gradle(.kts) found"; find proj -maxdepth 3; exit 1; }
           ROOT=$(dirname "$SETTINGS")
           echo "Project root: $ROOT"
@@ -50,7 +49,8 @@ jobs:
       - name: Show errors
         if: failure()
         working-directory: ${{ env.PROJ_DIR }}
-        run: grep -nE "^e: |error:|What went wrong|Caused by|Could not|not found" -A3 build.log | head -70
+        run: |
+          grep -nE "^e: |error:|What went wrong|Caused by|Could not|not found" -A3 build.log | head -70
 
       - name: Upload build log
         if: always()
