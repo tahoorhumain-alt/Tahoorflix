@@ -47,10 +47,13 @@ jobs:
         run: |
           NAME=$(echo "${ZIP#./}" | sed 's/\.zip$//; s#[/ ]#_#g')
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
-          mkdir -p proj out
+          mkdir -p proj out logs
+          LOG="$GITHUB_WORKSPACE/logs/$NAME.log"
+          ERR="$GITHUB_WORKSPACE/logs/$NAME-errors.txt"
+
           unzip -o -q "$ZIP" -d proj
           S=$(find proj -maxdepth 4 \( -name settings.gradle -o -name settings.gradle.kts \) | head -1)
-          [ -n "$S" ] || { echo "No settings.gradle found in $ZIP"; exit 1; }
+          [ -n "$S" ] || { echo "No settings.gradle found in $ZIP" | tee "$ERR"; exit 1; }
           P=$(dirname "$S")
 
           SDKM=$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager
@@ -62,16 +65,32 @@ jobs:
 
           cd "$P"
           if [ -f gradlew ]; then chmod +x gradlew; G=./gradlew; else G=gradle; fi
-          $G assembleDebug --console=plain --stacktrace -Dorg.gradle.jvmargs="-Xmx3g" 2>&1 | tee build.log || {
-            grep -nE "^e: |error:|What went wrong|Caused by|Could not|not found" -A3 build.log | head -60
+          $G assembleDebug --console=plain --stacktrace -Dorg.gradle.jvmargs="-Xmx3g" 2>&1 | tee "$LOG" || {
+            {
+              echo "=== KOTLIN / JAVA ERRORS ==="
+              grep -E "^e: |error:" "$LOG" | sed 's#file://.*/proj/##' | head -80
+              echo
+              echo "=== WHAT WENT WRONG ==="
+              grep -A8 "What went wrong" "$LOG" | head -30
+            } | tee "$ERR"
             exit 1
           }
+
           APK=$(find . -path "*build/outputs/apk/debug/*.apk" | head -1)
-          [ -n "$APK" ] || { echo "No debug APK produced"; exit 1; }
+          [ -n "$APK" ] || { echo "No debug APK produced" | tee "$ERR"; exit 1; }
           cp "$APK" "$GITHUB_WORKSPACE/out/$NAME.apk"
 
-      - uses: actions/upload-artifact@v5
+      - name: Upload APK
+        uses: actions/upload-artifact@v5
         with:
-          name: ${{ steps.b.outputs.name }}
+          name: apk-${{ steps.b.outputs.name }}
           path: out/*.apk
           if-no-files-found: error
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: logs-${{ steps.b.outputs.name }}
+          path: logs/*
+          if-no-files-found: ignore
