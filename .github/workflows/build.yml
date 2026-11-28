@@ -1,9 +1,34 @@
 name: Build APKs from zips
-on: [workflow_dispatch, push]
+on:
+  workflow_dispatch:
+  push:
+    paths: ['**.zip', '.github/workflows/build.yml']
+
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build:
+  list:
     runs-on: ubuntu-latest
+    outputs:
+      zips: ${{ steps.f.outputs.zips }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: f
+        run: |
+          echo "zips=$(find . -name '*.zip' -not -path './.git/*' | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: list
+    if: needs.list.outputs.zips != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        zip: ${{ fromJson(needs.list.outputs.zips) }}
+    env:
+      ZIP: ${{ matrix.zip }}
     steps:
       - uses: actions/checkout@v5
 
@@ -16,64 +41,37 @@ jobs:
         with:
           gradle-version: 8.11.1
 
-      - name: Build every zip into an APK
+      - name: Build
+        id: b
         shell: bash
         run: |
-          set +e
+          NAME=$(echo "${ZIP#./}" | sed 's/\.zip$//; s#[/ ]#_#g')
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          mkdir -p proj out
+          unzip -o -q "$ZIP" -d proj
+          S=$(find proj -maxdepth 4 \( -name settings.gradle -o -name settings.gradle.kts \) | head -1)
+          [ -n "$S" ] || { echo "No settings.gradle found in $ZIP"; exit 1; }
+          P=$(dirname "$S")
+
           SDKM=$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager
-          yes | $SDKM --licenses > /dev/null 2>&1
-          mkdir -p "$GITHUB_WORKSPACE/out" "$GITHUB_WORKSPACE/logs"
-          FAILED=0
+          yes | $SDKM --licenses >/dev/null 2>&1 || true
+          SDK=$(grep -rhoE "compileSdk(Version)?[ =(]+[0-9]+" "$P" --include=build.gradle --include=build.gradle.kts 2>/dev/null | grep -oE "[0-9]+" | sort -n | tail -1)
+          SDK=${SDK:-35}
+          [ -d "$ANDROID_HOME/platforms/android-$SDK" ] || $SDKM "platforms;android-$SDK" >/dev/null
+          echo "sdk.dir=$ANDROID_HOME" > "$P/local.properties"
 
-          mapfile -t ZIPS < <(find . -name "*.zip" -not -path "./.git/*" -not -path "./out/*")
-          [ ${#ZIPS[@]} -gt 0 ] || { echo "No zip files found"; exit 1; }
+          cd "$P"
+          if [ -f gradlew ]; then chmod +x gradlew; G=./gradlew; else G=gradle; fi
+          $G assembleDebug --console=plain --stacktrace -Dorg.gradle.jvmargs="-Xmx3g" 2>&1 | tee build.log || {
+            grep -nE "^e: |error:|What went wrong|Caused by|Could not|not found" -A3 build.log | head -60
+            exit 1
+          }
+          APK=$(find . -path "*build/outputs/apk/debug/*.apk" | head -1)
+          [ -n "$APK" ] || { echo "No debug APK produced"; exit 1; }
+          cp "$APK" "$GITHUB_WORKSPACE/out/$NAME.apk"
 
-          for ZIP in "${ZIPS[@]}"; do
-            NAME=$(basename "$ZIP" .zip | tr ' ' '_')
-            echo "::group::$NAME"
-            D="$GITHUB_WORKSPACE/proj/$NAME"
-            mkdir -p "$D"
-            unzip -o -q "$ZIP" -d "$D"
-
-            S=$(find "$D" -maxdepth 4 \( -name settings.gradle -o -name settings.gradle.kts \) | head -1)
-            if [ -z "$S" ]; then echo "No settings.gradle in $ZIP"; FAILED=1; echo "::endgroup::"; continue; fi
-            P=$(dirname "$S")
-
-            # install the SDK platform the project asks for
-            SDK=$(grep -rhoE "compileSdk(Version)?[ =(]+[0-9]+" "$P"/app/build.gradle* 2>/dev/null | grep -oE "[0-9]+" | head -1)
-            SDK=${SDK:-35}
-            $SDKM "platforms;android-$SDK" "build-tools;$SDK.0.0" > /dev/null 2>&1 \
-              || $SDKM "platforms;android-$SDK" "build-tools;34.0.0" > /dev/null
-            echo "sdk.dir=$ANDROID_HOME" > "$P/local.properties"
-
-            cd "$P"
-            if [ -f gradlew ]; then chmod +x gradlew; G=./gradlew; else G=gradle; fi
-            $G :app:assembleDebug --console=plain --stacktrace > "$GITHUB_WORKSPACE/logs/$NAME.log" 2>&1
-            RC=$?
-            if [ $RC -eq 0 ]; then
-              cp app/build/outputs/apk/debug/*.apk "$GITHUB_WORKSPACE/out/$NAME.apk" && echo "OK: $NAME.apk"
-            else
-              echo "FAILED: $NAME"
-              grep -nE "^e: |error:|What went wrong|Caused by|Could not|not found" -A3 "$GITHUB_WORKSPACE/logs/$NAME.log" | head -60
-              FAILED=1
-            fi
-            cd "$GITHUB_WORKSPACE"
-            echo "::endgroup::"
-          done
-          exit $FAILED
-
-      - name: Upload APKs
-        if: always()
-        uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v5
         with:
-          name: apks
+          name: ${{ steps.b.outputs.name }}
           path: out/*.apk
-          if-no-files-found: warn
-
-      - name: Upload build logs
-        if: always()
-        uses: actions/upload-artifact@v5
-        with:
-          name: logs
-          path: logs/*.log
-          if-no-files-found: ignore
+          if-no-files-found: error
