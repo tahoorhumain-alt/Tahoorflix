@@ -1,4 +1,4 @@
-name: Build APK
+name: Build tahoortub APK
 on: [workflow_dispatch, push]
 
 jobs:
@@ -7,18 +7,20 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Unzip project
+      - name: Locate project
         run: |
-          ZIP=$(find . -name "*.zip" -not -path "./.git/*" | head -1)
-          echo "Found: $ZIP"
-          [ -n "$ZIP" ] || { echo "No zip found"; exit 1; }
-          mkdir -p proj
-          unzip -o -q "$ZIP" -d proj
-          SETTINGS=$(find proj -maxdepth 3 \( -name settings.gradle -o -name settings.gradle.kts \) | head -1)
-          [ -n "$SETTINGS" ] || { echo "No settings.gradle(.kts) found"; find proj -maxdepth 3; exit 1; }
-          ROOT=$(dirname "$SETTINGS")
-          echo "Project root: $ROOT"
-          echo "PROJ_DIR=$ROOT" >> "$GITHUB_ENV"
+          S=$(find . -maxdepth 4 \( -name settings.gradle -o -name settings.gradle.kts \) -not -path "./.git/*" | head -1)
+          if [ -z "$S" ]; then
+            ZIP=$(find . -name "*.zip" -not -path "./.git/*" | head -1)
+            [ -n "$ZIP" ] || { echo "No project and no zip found"; exit 1; }
+            echo "Unzipping $ZIP"
+            mkdir -p proj
+            unzip -o -q "$ZIP" -d proj
+            S=$(find proj -maxdepth 4 \( -name settings.gradle -o -name settings.gradle.kts \) | head -1)
+          fi
+          [ -n "$S" ] || { echo "No settings.gradle found"; exit 1; }
+          echo "PROJ_DIR=$(dirname "$S")" >> "$GITHUB_ENV"
+          echo "Project root: $(dirname "$S")"
 
       - uses: actions/setup-java@v5
         with:
@@ -39,30 +41,23 @@ jobs:
         shell: bash
         working-directory: ${{ env.PROJ_DIR }}
         run: |
-          if [ -f gradlew ]; then
-            chmod +x gradlew
-            ./gradlew :app:assembleDebug --console=plain --stacktrace 2>&1 | tee build.log
-          else
-            gradle :app:assembleDebug --console=plain --stacktrace 2>&1 | tee build.log
-          fi
+          gradle :app:assembleDebug --console=plain --stacktrace 2>&1 | tee build.log
 
       - name: Show errors
         if: failure()
         working-directory: ${{ env.PROJ_DIR }}
         run: |
-          grep -nE "^e: |error:|What went wrong|Caused by|Could not|not found" -A3 build.log | head -70
+          grep -nE "^e: |error:|What went wrong|Caused by|Could not|not found" -A3 build.log | head -80
 
-      - name: Upload build log
-        if: always()
-        uses: actions/upload-artifact@v5
-        with:
-          name: build-log
-          path: ${{ env.PROJ_DIR }}/build.log
-          if-no-files-found: ignore
+      - name: Name the APK
+        working-directory: ${{ env.PROJ_DIR }}
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/debug/*.apk out/tahoortub.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v5
         with:
-          name: tahoorwatch-apk
-          path: ${{ env.PROJ_DIR }}/app/build/outputs/apk/debug/*.apk
+          name: tahoortub
+          path: ${{ env.PROJ_DIR }}/out/tahoortub.apk
           if-no-files-found: error
