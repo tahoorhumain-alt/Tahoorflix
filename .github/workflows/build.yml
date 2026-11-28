@@ -11,7 +11,6 @@ jobs:
           echo "Found: $ZIP"
           mkdir -p proj
           unzip -o "$ZIP" -d proj
-          ls -la proj
       - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: 17 }
       - run: |
@@ -20,9 +19,14 @@ jobs:
       - uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: 8.11.1
-          build-root-directory: proj
-      - run: gradle :app:assembleDebug --stacktrace
+      - name: Build
+        shell: bash
         working-directory: proj
+        run: gradle :app:assembleDebug --console=plain 2>&1 | tee build.log
+      - name: Show errors
+        if: failure()
+        working-directory: proj
+        run: grep -nE "^e: |error:|What went wrong|Caused by|Could not|not found" -A3 build.log | head -70
       - uses: actions/upload-artifact@v5
         with:
           name: tahoorwatch-apk
