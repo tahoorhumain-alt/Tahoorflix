@@ -1,4 +1,5 @@
 name: Build APKs from zips
+
 on:
   workflow_dispatch:
   push:
@@ -23,12 +24,16 @@ jobs:
     needs: list
     if: needs.list.outputs.zips != '[]'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         zip: ${{ fromJson(needs.list.outputs.zips) }}
     env:
       ZIP: ${{ matrix.zip }}
+      # Optional repo secret: your google-services.json, base64 encoded.
+      # (Settings > Secrets and variables > Actions > New repository secret)
+      GOOGLE_SERVICES_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
     steps:
       - uses: actions/checkout@v5
 
@@ -37,24 +42,95 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - uses: gradle/actions/setup-gradle@v5
-        with:
-          gradle-version: 8.11.1
-
-      - name: Build
-        id: b
+      - name: Unpack and detect project type
+        id: p
         shell: bash
         run: |
           NAME=$(echo "${ZIP#./}" | sed 's/\.zip$//; s#[/ ]#_#g')
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
           mkdir -p proj out logs
+          unzip -o -q "$ZIP" -d proj
+
+          # Flutter project = a pubspec.yaml that depends on the flutter sdk
+          PUB=$(find proj -maxdepth 4 -name pubspec.yaml -not -path '*/.*' \
+                | while read -r f; do grep -q "sdk: flutter" "$f" && echo "$f" && break; done)
+          if [ -n "$PUB" ]; then
+            echo "type=flutter" >> "$GITHUB_OUTPUT"
+            echo "dir=$(dirname "$PUB")" >> "$GITHUB_OUTPUT"
+          else
+            S=$(find proj -maxdepth 4 \( -name settings.gradle -o -name settings.gradle.kts \) | head -1)
+            if [ -z "$S" ]; then
+              echo "No pubspec.yaml (Flutter) or settings.gradle (Android) found in $ZIP" | tee "logs/$NAME-errors.txt"
+              exit 1
+            fi
+            echo "type=gradle" >> "$GITHUB_OUTPUT"
+            echo "dir=$(dirname "$S")" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ---------------------------- Flutter ----------------------------
+      - name: Set up Flutter
+        if: steps.p.outputs.type == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build Flutter APK
+        if: steps.p.outputs.type == 'flutter'
+        shell: bash
+        env:
+          NAME: ${{ steps.p.outputs.name }}
+          DIR: ${{ steps.p.outputs.dir }}
+        run: |
           LOG="$GITHUB_WORKSPACE/logs/$NAME.log"
           ERR="$GITHUB_WORKSPACE/logs/$NAME-errors.txt"
+          cd "$DIR"
 
-          unzip -o -q "$ZIP" -d proj
-          S=$(find proj -maxdepth 4 \( -name settings.gradle -o -name settings.gradle.kts \) | head -1)
-          [ -n "$S" ] || { echo "No settings.gradle found in $ZIP" | tee "$ERR"; exit 1; }
-          P=$(dirname "$S")
+          # Firebase config (the repo does not ship it). Use the file from the
+          # zip if present, otherwise the repo secret.
+          if [ ! -f android/app/google-services.json ]; then
+            if [ -n "$GOOGLE_SERVICES_B64" ]; then
+              echo "$GOOGLE_SERVICES_B64" | base64 -d > android/app/google-services.json
+            else
+              echo "Missing android/app/google-services.json. Put it in the zip (android/app/) or add the repo secret GOOGLE_SERVICES_JSON_B64." | tee "$ERR"
+              exit 1
+            fi
+          fi
+
+          # Accept Android SDK licenses so Gradle can auto-install SDK parts.
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+
+          flutter --version
+          flutter pub get 2>&1 | tee "$LOG"
+          # The project only ships arm64 libraries (abiFilters), so build just that.
+          flutter build apk --release --target-platform android-arm64 2>&1 | tee -a "$LOG" || {
+            {
+              echo "=== ERRORS ==="
+              grep -E "^e: |error:|Error:|FAILURE|What went wrong" -A3 "$LOG" | head -120
+            } | tee "$ERR"
+            exit 1
+          }
+
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+          [ -f "$APK" ] || { echo "No release APK produced" | tee "$ERR"; exit 1; }
+          cp "$APK" "$GITHUB_WORKSPACE/out/$NAME.apk"
+
+      # ------------------------ Plain Android/Gradle -------------------
+      - uses: gradle/actions/setup-gradle@v5
+        if: steps.p.outputs.type == 'gradle'
+        with:
+          gradle-version: 8.11.1
+
+      - name: Build Gradle APK
+        if: steps.p.outputs.type == 'gradle'
+        shell: bash
+        env:
+          NAME: ${{ steps.p.outputs.name }}
+          DIR: ${{ steps.p.outputs.dir }}
+        run: |
+          LOG="$GITHUB_WORKSPACE/logs/$NAME.log"
+          ERR="$GITHUB_WORKSPACE/logs/$NAME-errors.txt"
+          P="$DIR"
 
           SDKM=$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager
           yes | $SDKM --licenses >/dev/null 2>&1 || true
@@ -83,7 +159,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v5
         with:
-          name: apk-${{ steps.b.outputs.name }}
+          name: apk-${{ steps.p.outputs.name }}
           path: out/*.apk
           if-no-files-found: error
 
@@ -91,6 +167,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v5
         with:
-          name: logs-${{ steps.b.outputs.name }}
+          name: logs-${{ steps.p.outputs.name }}
           path: logs/*
           if-no-files-found: ignore
