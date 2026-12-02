@@ -1,6 +1,10 @@
 name: Build APK
 on:
   workflow_dispatch:
+    inputs:
+      zip:
+        description: 'Source zip path in the repo (leave empty to use the newest .zip, or the repo files if there is no zip)'
+        required: false
   push:
     branches: [main, master]
 
@@ -16,34 +20,48 @@ jobs:
       - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: 17 }
 
-      # Find the folder that has settings.gradle AND app/build.gradle (prefers proj/)
+      # 1) Unzip the source zip (if there is one) into a work folder
+      - name: Unzip source
+        run: |
+          ZIP="${{ github.event.inputs.zip }}"
+          if [ -z "$ZIP" ]; then
+            ZIP=$(find . -maxdepth 3 -iname '*.zip' -not -path './.git/*' | sort -V | tail -n1)
+          fi
+          SRC="$RUNNER_TEMP/src"; rm -rf "$SRC"; mkdir -p "$SRC"
+          if [ -n "$ZIP" ] && [ -f "$ZIP" ]; then
+            echo "Using zip: $ZIP"
+            unzip -q "$ZIP" -d "$SRC"
+          else
+            echo "No zip found. Using the repo files directly."
+            cp -a . "$SRC/"
+          fi
+          echo "SRC=$SRC" >> "$GITHUB_ENV"
+          echo "--- unzipped files (top levels) ---"
+          find "$SRC" -maxdepth 3 -not -path '*/.git*' | sort | head -80
+
+      # 2) Find the folder with settings.gradle and app/build.gradle
       - name: Locate project
         run: |
-          echo "--- all gradle files in repo ---"
-          find . -name '*.gradle*' -not -path './.git/*' | sort
+          echo "--- gradle files ---"; find "$SRC" -name '*.gradle*' | sort
           PROJ=""
-          for d in ./proj . $(find . -maxdepth 2 -type d -not -path './.git*' -not -path './.github*'); do
-            if ls "$d"/settings.gradle* >/dev/null 2>&1 && [ -f "$d/app/build.gradle" -o -f "$d/app/build.gradle.kts" ]; then PROJ="$d"; break; fi
+          for d in $(find "$SRC" -maxdepth 4 -type d -not -path '*/.git*' | sort); do
+            if ls "$d"/settings.gradle* >/dev/null 2>&1 && { [ -f "$d/app/build.gradle" ] || [ -f "$d/app/build.gradle.kts" ]; }; then PROJ="$d"; break; fi
           done
           if [ -z "$PROJ" ]; then
-            echo "::error::No folder has both settings.gradle and app/build.gradle. See the file list above."
+            echo "::error::No folder has both settings.gradle and app/build.gradle inside the zip. See the file list above."
             exit 1
           fi
           echo "PROJ=$PROJ" >> "$GITHUB_ENV"
           echo "Project folder: $PROJ"
-          echo "--- project files ---"; ls -la "$PROJ"
+          ls -la "$PROJ" "$PROJ/app"
 
-      # Stop early with a clear message if the upload is missing files
       - name: Check project files
         run: |
           ok=1
           for f in settings.gradle build.gradle app/build.gradle app/src/main/AndroidManifest.xml app/cinenova-debug.keystore; do
-            if [ -s "$PROJ/$f" ]; then echo "OK       $PROJ/$f ($(wc -c < "$PROJ/$f") bytes)"
-            else echo "::error::MISSING or EMPTY: $PROJ/$f"; ok=0; fi
+            if [ -s "$PROJ/$f" ]; then echo "OK       $f"; else echo "::error::MISSING or EMPTY: $f"; ok=0; fi
           done
-          echo "--- app folder ---"; ls -la "$PROJ/app"
-          echo "--- app/build.gradle (first lines) ---"; head -n 12 "$PROJ/app/build.gradle" || true
-          [ "$ok" = 1 ] || { echo "Re-upload the missing files to GitHub (keep the same folders)."; exit 1; }
+          [ "$ok" = 1 ] || exit 1
 
       - run: |
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
@@ -52,7 +70,6 @@ jobs:
       - uses: gradle/actions/setup-gradle@v5
         with: { gradle-version: 8.11.1 }
 
-      # Full build log is saved to build.log, so errors can be read even after the job fails
       - name: Build
         id: build
         run: |
@@ -60,20 +77,13 @@ jobs:
           gradle :app:assembleDebug --stacktrace --info 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
         working-directory: ${{ env.PROJ }}
 
-      # Runs only when the build fails: shows the error lines at the top of the run page
       - name: Show build errors
         if: failure() && steps.build.outcome == 'failure'
         run: |
           {
-            echo "## Build failed"
-            echo '### Error lines'
-            echo '```'
+            echo "## Build failed"; echo '```'
             grep -nE "error:|e: |FAILED|What went wrong|Caused by|Exception|Could not|not found|Execution failed" build.log | head -60
-            echo '```'
-            echo '### Last 60 lines'
-            echo '```'
-            tail -n 60 build.log
-            echo '```'
+            echo '```'; echo '### Last 60 lines'; echo '```'; tail -n 60 build.log; echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           grep -E "e: |error:|What went wrong|Caused by" build.log | head -20 | while read -r l; do echo "::error::$l"; done
 
@@ -87,7 +97,7 @@ jobs:
 
       - name: Prepare APK
         run: |
-          cp "$PROJ"/app/build/outputs/apk/debug/*.apk CineNova.apk
+          cp "$PROJ"/app/build/outputs/apk/debug/*.apk "$GITHUB_WORKSPACE/CineNova.apk"
           ls -lh CineNova.apk
           sha256sum CineNova.apk
 
