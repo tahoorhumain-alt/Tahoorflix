@@ -1,172 +1,54 @@
-name: Build APKs from zips
-
+name: Build APK
 on:
   workflow_dispatch:
   push:
-    paths: ['**.zip', '.github/workflows/build.yml']
+    branches: [main, master]
 
-concurrency:
-  group: apk-${{ github.ref }}
-  cancel-in-progress: true
+permissions:
+  contents: write   # needed to publish the release
 
 jobs:
-  list:
-    runs-on: ubuntu-latest
-    outputs:
-      zips: ${{ steps.f.outputs.zips }}
-    steps:
-      - uses: actions/checkout@v5
-      - id: f
-        run: |
-          echo "zips=$(find . -name '*.zip' -not -path './.git/*' | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
-
   build:
-    needs: list
-    if: needs.list.outputs.zips != '[]'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        zip: ${{ fromJson(needs.list.outputs.zips) }}
-    env:
-      ZIP: ${{ matrix.zip }}
-      # Optional repo secret: your google-services.json, base64 encoded.
-      # (Settings > Secrets and variables > Actions > New repository secret)
-      GOOGLE_SERVICES_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
     steps:
       - uses: actions/checkout@v5
 
       - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: 17
+        with: { distribution: temurin, java-version: 17 }
 
-      - name: Unpack and detect project type
-        id: p
-        shell: bash
-        run: |
-          NAME=$(echo "${ZIP#./}" | sed 's/\.zip$//; s#[/ ]#_#g')
-          echo "name=$NAME" >> "$GITHUB_OUTPUT"
-          mkdir -p proj out logs
-          unzip -o -q "$ZIP" -d proj
+      - run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0"
 
-          # Flutter project = a pubspec.yaml that depends on the flutter sdk
-          PUB=$(find proj -maxdepth 4 -name pubspec.yaml -not -path '*/.*' \
-                | while read -r f; do grep -q "sdk: flutter" "$f" && echo "$f" && break; done)
-          if [ -n "$PUB" ]; then
-            echo "type=flutter" >> "$GITHUB_OUTPUT"
-            echo "dir=$(dirname "$PUB")" >> "$GITHUB_OUTPUT"
-          else
-            S=$(find proj -maxdepth 4 \( -name settings.gradle -o -name settings.gradle.kts \) | head -1)
-            if [ -z "$S" ]; then
-              echo "No pubspec.yaml (Flutter) or settings.gradle (Android) found in $ZIP" | tee "logs/$NAME-errors.txt"
-              exit 1
-            fi
-            echo "type=gradle" >> "$GITHUB_OUTPUT"
-            echo "dir=$(dirname "$S")" >> "$GITHUB_OUTPUT"
-          fi
-
-      # ---------------------------- Flutter ----------------------------
-      - name: Set up Flutter
-        if: steps.p.outputs.type == 'flutter'
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
-
-      - name: Build Flutter APK
-        if: steps.p.outputs.type == 'flutter'
-        shell: bash
-        env:
-          NAME: ${{ steps.p.outputs.name }}
-          DIR: ${{ steps.p.outputs.dir }}
-        run: |
-          LOG="$GITHUB_WORKSPACE/logs/$NAME.log"
-          ERR="$GITHUB_WORKSPACE/logs/$NAME-errors.txt"
-          cd "$DIR"
-
-          # Firebase config (the repo does not ship it). Use the file from the
-          # zip if present, otherwise the repo secret.
-          if [ ! -f android/app/google-services.json ]; then
-            if [ -n "$GOOGLE_SERVICES_B64" ]; then
-              echo "$GOOGLE_SERVICES_B64" | base64 -d > android/app/google-services.json
-            else
-              echo "Missing android/app/google-services.json. Put it in the zip (android/app/) or add the repo secret GOOGLE_SERVICES_JSON_B64." | tee "$ERR"
-              exit 1
-            fi
-          fi
-
-          # Accept Android SDK licenses so Gradle can auto-install SDK parts.
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
-
-          flutter --version
-          flutter pub get 2>&1 | tee "$LOG"
-          # The project only ships arm64 libraries (abiFilters), so build just that.
-          flutter build apk --release --target-platform android-arm64 2>&1 | tee -a "$LOG" || {
-            {
-              echo "=== ERRORS ==="
-              grep -E "^e: |error:|Error:|FAILURE|What went wrong" -A3 "$LOG" | head -120
-            } | tee "$ERR"
-            exit 1
-          }
-
-          APK="build/app/outputs/flutter-apk/app-release.apk"
-          [ -f "$APK" ] || { echo "No release APK produced" | tee "$ERR"; exit 1; }
-          cp "$APK" "$GITHUB_WORKSPACE/out/$NAME.apk"
-
-      # ------------------------ Plain Android/Gradle -------------------
       - uses: gradle/actions/setup-gradle@v5
-        if: steps.p.outputs.type == 'gradle'
-        with:
-          gradle-version: 8.11.1
+        with: { gradle-version: 8.11.1 }
 
-      - name: Build Gradle APK
-        if: steps.p.outputs.type == 'gradle'
-        shell: bash
-        env:
-          NAME: ${{ steps.p.outputs.name }}
-          DIR: ${{ steps.p.outputs.dir }}
+      - run: gradle :app:assembleDebug --stacktrace
+        working-directory: proj
+
+      # Fixed file name so the download link never changes
+      - name: Prepare APK
         run: |
-          LOG="$GITHUB_WORKSPACE/logs/$NAME.log"
-          ERR="$GITHUB_WORKSPACE/logs/$NAME-errors.txt"
-          P="$DIR"
+          cp proj/app/build/outputs/apk/debug/*.apk CineNova.apk
+          ls -lh CineNova.apk
+          sha256sum CineNova.apk
 
-          SDKM=$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager
-          yes | $SDKM --licenses >/dev/null 2>&1 || true
-          SDK=$(grep -rhoE "compileSdk(Version)?[ =(]+[0-9]+" "$P" --include=build.gradle --include=build.gradle.kts 2>/dev/null | grep -oE "[0-9]+" | sort -n | tail -1)
-          SDK=${SDK:-35}
-          [ -d "$ANDROID_HOME/platforms/android-$SDK" ] || $SDKM "platforms;android-$SDK" >/dev/null
-          echo "sdk.dir=$ANDROID_HOME" > "$P/local.properties"
+      # Move the "latest" tag to this commit
+      - name: Move latest tag
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git tag -f latest
+          git push -f origin latest
 
-          cd "$P"
-          if [ -f gradlew ]; then chmod +x gradlew; G=./gradlew; else G=gradle; fi
-          $G assembleDebug --console=plain --stacktrace -Dorg.gradle.jvmargs="-Xmx3g" 2>&1 | tee "$LOG" || {
-            {
-              echo "=== KOTLIN / JAVA ERRORS ==="
-              grep -E "^e: |error:" "$LOG" | sed 's#file://.*/proj/##' | head -80
-              echo
-              echo "=== WHAT WENT WRONG ==="
-              grep -A8 "What went wrong" "$LOG" | head -30
-            } | tee "$ERR"
-            exit 1
-          }
-
-          APK=$(find . -path "*build/outputs/apk/debug/*.apk" | head -1)
-          [ -n "$APK" ] || { echo "No debug APK produced" | tee "$ERR"; exit 1; }
-          cp "$APK" "$GITHUB_WORKSPACE/out/$NAME.apk"
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v5
+      # Release files are plain files, never zipped
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
         with:
-          name: apk-${{ steps.p.outputs.name }}
-          path: out/*.apk
-          if-no-files-found: error
-
-      - name: Upload logs
-        if: always()
-        uses: actions/upload-artifact@v5
-        with:
-          name: logs-${{ steps.p.outputs.name }}
-          path: logs/*
-          if-no-files-found: ignore
+          tag_name: latest
+          name: CineNova (latest build)
+          body: "Direct APK. Built from commit ${{ github.sha }}"
+          files: CineNova.apk
+          overwrite_files: true
+          make_latest: true
+          fail_on_unmatched_files: true
