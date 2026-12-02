@@ -5,7 +5,7 @@ on:
     branches: [main, master]
 
 permissions:
-  contents: write   # needed to publish the release
+  contents: write
 
 jobs:
   build:
@@ -16,6 +16,14 @@ jobs:
       - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: 17 }
 
+      # Find the folder that contains settings.gradle (root or proj/)
+      - name: Locate project
+        run: |
+          S=$(find . -maxdepth 2 -name 'settings.gradle*' -not -path './.git/*' | head -n1)
+          if [ -z "$S" ]; then echo "No settings.gradle found. Files in repo:"; ls -la; exit 1; fi
+          echo "PROJ=$(dirname "$S")" >> "$GITHUB_ENV"
+          echo "Project folder: $(dirname "$S")"
+
       - run: |
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0"
@@ -23,17 +31,16 @@ jobs:
       - uses: gradle/actions/setup-gradle@v5
         with: { gradle-version: 8.11.1 }
 
-      - run: gradle :app:assembleDebug --stacktrace
-        working-directory: proj
+      - name: Build
+        run: gradle :app:assembleDebug --stacktrace
+        working-directory: ${{ env.PROJ }}
 
-      # Fixed file name so the download link never changes
       - name: Prepare APK
         run: |
-          cp proj/app/build/outputs/apk/debug/*.apk CineNova.apk
+          cp "$PROJ"/app/build/outputs/apk/debug/*.apk CineNova.apk
           ls -lh CineNova.apk
           sha256sum CineNova.apk
 
-      # Move the "latest" tag to this commit
       - name: Move latest tag
         run: |
           git config user.name "github-actions"
@@ -41,7 +48,6 @@ jobs:
           git tag -f latest
           git push -f origin latest
 
-      # Release files are plain files, never zipped
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
