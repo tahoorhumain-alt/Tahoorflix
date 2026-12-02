@@ -16,15 +16,34 @@ jobs:
       - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: 17 }
 
-      # Find the folder that contains settings.gradle (repo root or proj/)
+      # Find the folder that has settings.gradle AND app/build.gradle (prefers proj/)
       - name: Locate project
         run: |
-          S=$(find . -maxdepth 2 -name 'settings.gradle*' -not -path './.git/*' | head -n1)
-          if [ -z "$S" ]; then echo "No settings.gradle found. Files in repo:"; ls -la; exit 1; fi
-          echo "PROJ=$(dirname "$S")" >> "$GITHUB_ENV"
-          echo "Project folder: $(dirname "$S")"
-          echo "--- repo files ---"; ls -la; echo "--- project files ---"; ls -la "$(dirname "$S")"
-          echo "--- keystore ---"; ls -l "$(dirname "$S")"/app/cinenova-debug.keystore || echo "KEYSTORE MISSING"
+          echo "--- all gradle files in repo ---"
+          find . -name '*.gradle*' -not -path './.git/*' | sort
+          PROJ=""
+          for d in ./proj . $(find . -maxdepth 2 -type d -not -path './.git*' -not -path './.github*'); do
+            if ls "$d"/settings.gradle* >/dev/null 2>&1 && [ -f "$d/app/build.gradle" -o -f "$d/app/build.gradle.kts" ]; then PROJ="$d"; break; fi
+          done
+          if [ -z "$PROJ" ]; then
+            echo "::error::No folder has both settings.gradle and app/build.gradle. See the file list above."
+            exit 1
+          fi
+          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
+          echo "Project folder: $PROJ"
+          echo "--- project files ---"; ls -la "$PROJ"
+
+      # Stop early with a clear message if the upload is missing files
+      - name: Check project files
+        run: |
+          ok=1
+          for f in settings.gradle build.gradle app/build.gradle app/src/main/AndroidManifest.xml app/cinenova-debug.keystore; do
+            if [ -s "$PROJ/$f" ]; then echo "OK       $PROJ/$f ($(wc -c < "$PROJ/$f") bytes)"
+            else echo "::error::MISSING or EMPTY: $PROJ/$f"; ok=0; fi
+          done
+          echo "--- app folder ---"; ls -la "$PROJ/app"
+          echo "--- app/build.gradle (first lines) ---"; head -n 12 "$PROJ/app/build.gradle" || true
+          [ "$ok" = 1 ] || { echo "Re-upload the missing files to GitHub (keep the same folders)."; exit 1; }
 
       - run: |
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
