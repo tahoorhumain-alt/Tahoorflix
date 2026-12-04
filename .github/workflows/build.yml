@@ -1,127 +1,256 @@
 name: Build APK
+
 on:
+  push:
+    branches: [main, master]
+    paths: ['**.zip', '**.ZIP']   # runs only when a zip is added or changed
   workflow_dispatch:
     inputs:
       zip:
-        description: 'Source zip path in the repo (leave empty to use the most recently added .zip)'
+        description: 'Zip path in the repo (empty = most recently committed zip)'
         required: false
-  push:
-    branches: [main, master]
 
 permissions:
   contents: write
 
 jobs:
-  build:
+  # 1) Work out which zips are new or changed
+  detect:
     runs-on: ubuntu-latest
+    outputs:
+      zips: ${{ steps.find.outputs.zips }}
     steps:
       - uses: actions/checkout@v5
         with: { fetch-depth: 0 }
-
-      - uses: actions/setup-java@v5
-        with: { distribution: temurin, java-version: 17 }
-
-      # 1) Pick the zip, derive release name/tag from the zip file name, unzip it
-      - name: Unzip source
+      - id: find
+        env:
+          INPUT_ZIP: ${{ github.event.inputs.zip }}
+          BEFORE: ${{ github.event.before }}
+          EVENT: ${{ github.event_name }}
         run: |
-          ZIP="${{ github.event.inputs.zip }}"
-          if [ -z "$ZIP" ]; then
-            # newest zip by last commit time
-            ZIP=$(git ls-files '*.zip' '*.ZIP' | while read -r f; do echo "$(git log -1 --format=%ct -- "$f") $f"; done | sort -n | tail -n1 | cut -d' ' -f2-)
-          fi
-          SRC="$RUNNER_TEMP/src"; rm -rf "$SRC"; mkdir -p "$SRC"
-          if [ -n "$ZIP" ] && [ -f "$ZIP" ]; then
-            echo "Using zip: $ZIP"
-            unzip -q "$ZIP" -d "$SRC"
-            NAME=$(basename "$ZIP"); NAME="${NAME%.*}"
+          git config core.quotePath false
+          if [ "$EVENT" = "push" ]; then
+            if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              LIST=$(git diff --name-only --no-renames --diff-filter=AM "$BEFORE" "$GITHUB_SHA")
+            else
+              LIST=$(git diff-tree --root -r --no-commit-id --name-only --no-renames --diff-filter=AM "$GITHUB_SHA")
+            fi
+            LIST=$(echo "$LIST" | grep -iE '\.zip$' || true)
+          elif [ -n "$INPUT_ZIP" ]; then
+            [ -f "$INPUT_ZIP" ] || { echo "::error::Zip not found: $INPUT_ZIP"; exit 1; }
+            LIST="$INPUT_ZIP"
           else
-            echo "No zip found. Using the repo files directly."
-            cp -a . "$SRC/"
-            NAME="${GITHUB_REPOSITORY##*/}"
+            LIST=$(git ls-files | grep -iE '\.zip$' | while read -r f; do
+              echo "$(git log -1 --format=%ct -- "$f") $f"; done | sort -n | tail -n1 | cut -d' ' -f2-)
           fi
-          # safe tag / file name: letters, digits, dot, dash, underscore
-          TAG=$(echo "$NAME" | sed -E 's/[^A-Za-z0-9._-]+/-/g; s/^-+|-+$//g')
-          echo "SRC=$SRC" >> "$GITHUB_ENV"
-          echo "NAME=$NAME" >> "$GITHUB_ENV"
-          echo "TAG=$TAG" >> "$GITHUB_ENV"
-          echo "Release name: $NAME | tag: $TAG"
+          JSON=$(printf '%s\n' "$LIST" | jq -R . | jq -sc 'map(select(length > 0))')
+          echo "Zips to build: $JSON"
+          echo "zips=$JSON" >> "$GITHUB_OUTPUT"
 
-      # 2) Find the folder with settings.gradle(.kts) and app/build.gradle(.kts)
-      - name: Locate project
+  # 2) Build one APK per zip
+  build:
+    needs: detect
+    if: needs.detect.outputs.zips != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        zip: ${{ fromJSON(needs.detect.outputs.zips) }}
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+
+      - name: Unzip source
+        env:
+          ZIP: ${{ matrix.zip }}
         run: |
-          PROJ=""
-          for d in $(find "$SRC" -maxdepth 4 -type d -not -path '*/.git*' | sort); do
-            if ls "$d"/settings.gradle* >/dev/null 2>&1 && { [ -f "$d/app/build.gradle" ] || [ -f "$d/app/build.gradle.kts" ]; }; then PROJ="$d"; break; fi
-          done
-          if [ -z "$PROJ" ]; then
-            echo "::error::No folder has both settings.gradle(.kts) and app/build.gradle(.kts) inside the zip."
-            find "$SRC" -name '*.gradle*' | sort
-            exit 1
-          fi
-          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
-          echo "Project folder: $PROJ"
+          SRC="$RUNNER_TEMP/src"; mkdir -p "$SRC"
+          unzip -q "$ZIP" -d "$SRC"
+          NAME=$(basename "$ZIP"); NAME="${NAME%.*}"
+          TAG=$(echo "$NAME" | sed -E 's/[^A-Za-z0-9_-]+/-/g; s/^-+|-+$//g')
+          [ -n "$TAG" ] || TAG="app-$(echo "$NAME" | md5sum | cut -c1-8)"
+          { echo "SRC=$SRC"; echo "NAME=$NAME"; echo "TAG=$TAG"; } >> "$GITHUB_ENV"
 
-      - name: Check project files
+      - name: Detect project type
         run: |
-          [ -f "$PROJ/gradle.properties" ] || echo "android.useAndroidX=true" > "$PROJ/gradle.properties"
-          ok=1
-          ls "$PROJ"/settings.gradle* >/dev/null 2>&1 || { echo "::error::Missing settings.gradle(.kts)"; ok=0; }
-          ls "$PROJ"/build.gradle* >/dev/null 2>&1 || { echo "::error::Missing build.gradle(.kts)"; ok=0; }
-          [ -s "$PROJ/app/src/main/AndroidManifest.xml" ] || { echo "::error::Missing AndroidManifest.xml"; ok=0; }
-          [ "$ok" = 1 ] || exit 1
+          has() { grep -qE "\"$1\"[[:space:]]*:" "$d/package.json" 2>/dev/null; }
+          TYPE=""; PROJ=""
+          # shallowest folders first, so the project root wins over its android/ subfolder
+          while read -r _ d; do
+            if   [ -f "$d/pubspec.yaml" ]; then TYPE=flutter
+            elif has expo; then TYPE=expo
+            elif has react-native; then TYPE=reactnative
+            elif has @capacitor/core; then TYPE=capacitor
+            elif [ -f "$d/config.xml" ] && grep -q "<widget" "$d/config.xml"; then TYPE=cordova
+            elif compgen -G "$d/settings.gradle*" >/dev/null || compgen -G "$d/build.gradle*" >/dev/null; then TYPE=gradle
+            elif [ -f "$d/buildozer.spec" ] || [ -f "$d/main.py" ]; then TYPE=python
+            elif grep -qs -- "-android" "$d"/*.csproj; then TYPE=dotnet
+            elif [ -f "$d/project.godot" ]; then TYPE=godot
+            elif [ -d "$d/Assets" ] && [ -d "$d/ProjectSettings" ]; then TYPE=unity
+            elif [ -f "$d/package.json" ] || [ -f "$d/index.html" ]; then TYPE=web
+            fi
+            if [ -n "$TYPE" ]; then PROJ="$d"; break; fi
+          done < <(find "$SRC" -maxdepth 4 -type d \
+                     -not -path '*/.*' -not -path '*/node_modules*' -not -path '*/__MACOSX*' \
+                     -printf '%d %p\n' | sort -k1,1n -k2)
+          case "$TYPE" in
+            "") echo "::error::No supported project found in the zip"; exit 1 ;;
+            godot|unity) echo "::error::$TYPE projects are not supported by this workflow"; exit 1 ;;
+          esac
+          JAVA=17
+          case "$TYPE" in capacitor|web) JAVA=21 ;; esac
+          { echo "TYPE=$TYPE"; echo "PROJ=$PROJ"; echo "JAVA=$JAVA"; } >> "$GITHUB_ENV"
+          echo "Detected $TYPE in $PROJ" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - run: |
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0"
+      # ---------- Tools (only what this project needs) ----------
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: '${{ env.JAVA }}' }
 
-      - uses: gradle/actions/setup-gradle@v5
+      - if: contains(fromJSON('["expo","reactnative","capacitor","cordova","web"]'), env.TYPE)
+        uses: actions/setup-node@v5
+        with: { node-version: 22, package-manager-cache: false }
+
+      - if: env.TYPE == 'flutter'
+        uses: subosito/flutter-action@v2
+        with: { channel: stable }
+
+      - if: env.TYPE == 'gradle'
+        uses: gradle/actions/setup-gradle@v5
         with: { gradle-version: 8.11.1 }
 
-      - name: Build
+      - if: env.TYPE == 'python'
+        uses: actions/setup-python@v6
+        with: { python-version: '3.11' }
+
+      - if: env.TYPE == 'dotnet'
+        uses: actions/setup-dotnet@v5
+        with: { dotnet-version: 10.0.x }
+
+      - name: Accept Android licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      # ---------- Build ----------
+      - name: Build APK
         id: build
         run: |
-          set -o pipefail
-          gradle :app:assembleDebug --stacktrace --info 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
-        working-directory: ${{ env.PROJ }}
+          cat > "$RUNNER_TEMP/build.sh" <<'SCRIPT'
+          set -eo pipefail
+          cd "$PROJ"
+
+          node_install() {
+            if [ -f yarn.lock ]; then corepack enable; yarn install
+            elif [ -f pnpm-lock.yaml ]; then corepack enable; pnpm install
+            else npm install --legacy-peer-deps
+            fi
+          }
+          run_gradle() {   # run_gradle <folder> <task>
+            cd "$1"
+            if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+              sed -i 's/\r$//' gradlew; bash gradlew "$2" --stacktrace
+            else
+              gradle "$2" --stacktrace
+            fi
+          }
+          wrap_web() {     # wrap_web <folder with index.html>
+            WEB=$(realpath "$1"); W="$RUNNER_TEMP/webapp"; mkdir -p "$W/www"
+            cp -a "$WEB/." "$W/www/"; cd "$W"
+            ID="com.app.a$(echo "$TAG" | md5sum | cut -c1-10)"
+            jq -n --arg id "$ID" --arg n "$TAG" '{appId:$id, appName:$n, webDir:"www"}' > capacitor.config.json
+            npm init -y > /dev/null
+            npm install @capacitor/core @capacitor/cli @capacitor/android
+            npx cap add android
+            run_gradle android assembleDebug
+          }
+
+          case "$TYPE" in
+            gradle)
+              [ -f gradle.properties ] || echo "android.useAndroidX=true" > gradle.properties
+              run_gradle . assembleDebug ;;
+            flutter)
+              [ -d android ] || flutter create --platforms=android .
+              flutter pub get
+              flutter build apk --debug ;;
+            reactnative)
+              node_install
+              # release build, because a debug build does not include the JavaScript
+              run_gradle android assembleRelease ;;
+            expo)
+              node_install
+              npx expo prebuild --platform android --no-install
+              run_gradle android assembleRelease ;;
+            capacitor)
+              node_install
+              npm run build --if-present
+              [ -d android ] || npx cap add android
+              npx cap sync android
+              run_gradle android assembleDebug ;;
+            cordova)
+              npm install -g cordova
+              [ ! -f package.json ] || node_install
+              mkdir -p www
+              [ -d platforms/android ] || cordova platform add android
+              cordova build android --debug ;;
+            web)
+              if [ -f package.json ]; then
+                node_install
+                npm run build --if-present
+              fi
+              for out in dist build out www public .; do
+                [ -f "$out/index.html" ] && break
+              done
+              [ -f "$out/index.html" ] || { echo "error: no index.html found to package"; exit 1; }
+              wrap_web "$out" ;;
+            python)
+              sudo apt-get update
+              sudo apt-get install -y autoconf automake libtool libtool-bin pkg-config zlib1g-dev libncurses-dev cmake libffi-dev libssl-dev
+              pip install buildozer "cython<3.1" setuptools
+              [ -f buildozer.spec ] || buildozer init
+              sed -i 's/^#* *android.accept_sdk_license *=.*/android.accept_sdk_license = True/' buildozer.spec
+              buildozer android debug ;;
+            dotnet)
+              CSPROJ=$(grep -l -- "-android" ./*.csproj | head -n1)
+              TFM=$(grep -oE 'net[0-9]+\.[0-9]+-android[0-9.]*' "$CSPROJ" | head -n1)
+              dotnet workload install maui-android
+              dotnet publish "$CSPROJ" -f "$TFM" -c Release -p:AndroidPackageFormat=apk ;;
+          esac
+          SCRIPT
+          export PROJ SRC TYPE TAG
+          touch "$RUNNER_TEMP/start"
+          bash "$RUNNER_TEMP/build.sh" 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
       - name: Show build errors
         if: failure() && steps.build.outcome == 'failure'
         run: |
           {
             echo "## Build failed"; echo '```'
-            grep -nE "error:|e: |FAILED|What went wrong|Caused by|Could not|Execution failed" build.log | head -60
+            grep -nE "error:|e: |ERR!|FAILED|What went wrong|Caused by|Could not|Execution failed" build.log | head -60 || true
             echo '```'; echo '### Last 60 lines'; echo '```'; tail -n 60 build.log; echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload build log
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
-          name: build-log
+          name: build-log-${{ env.TAG }}
           path: build.log
           if-no-files-found: ignore
 
       - name: Prepare APK
         run: |
-          APK=$(ls "$PROJ"/app/build/outputs/apk/debug/*.apk | head -n1)
+          # only APKs created by this build, never ones that were already inside the zip
+          APK=$(find "$SRC" "$RUNNER_TEMP/webapp" -name '*.apk' -newer "$RUNNER_TEMP/start" \
+                  -not -name '*unsigned*' -not -name '*androidTest*' 2>/dev/null \
+                | awk '{ r = /Signed|universal/ ? 0 : 1; print r, $0 }' | sort | head -n1 | cut -d' ' -f2-)
+          [ -n "$APK" ] || { echo "::error::Build finished but no installable APK was found"; exit 1; }
           cp "$APK" "$GITHUB_WORKSPACE/$TAG.apk"
-          ls -lh "$TAG.apk"; sha256sum "$TAG.apk"
+          ls -lh "$TAG.apk"
 
-      # New zip name => new tag => new release. Same zip name rebuilt => that release is updated.
-      - name: Move tag
-        run: |
-          git config user.name "github-actions"
-          git config user.email "github-actions@users.noreply.github.com"
-          git tag -f "$TAG"
-          git push -f origin "$TAG"
-
+      # Same zip name again => that release is replaced. New zip name => new release.
       - name: Publish release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ env.TAG }}
-          name: ${{ env.NAME }}
-          body: "Direct APK built from ${{ env.NAME }}.zip, commit ${{ github.sha }}"
-          files: ${{ env.TAG }}.apk
-          overwrite_files: true
-          make_latest: true
-          fail_on_unmatched_files: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" "$TAG.apk" --target "$GITHUB_SHA" --title "$NAME" \
+            --notes "APK built from $NAME.zip ($TYPE), commit $GITHUB_SHA" --latest
