@@ -114,9 +114,9 @@ jobs:
         uses: subosito/flutter-action@v2
         with: { channel: stable }
 
-      - if: env.TYPE == 'gradle'
-        uses: gradle/actions/setup-gradle@v5
-        with: { gradle-version: 8.11.1 }
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '9.6.0'
 
       - if: env.TYPE == 'python'
         uses: actions/setup-python@v6
@@ -145,8 +145,25 @@ jobs:
           }
           run_gradle() {   # run_gradle <folder> <task>
             cd "$1"
+
             if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
-              sed -i 's/\r$//' gradlew; bash gradlew "$2" --stacktrace
+              sed -i 's/\r$//' gradlew
+
+              # Force projects that use a Gradle wrapper to use Gradle 9.6.0.
+              if [ -f gradle/wrapper/gradle-wrapper.properties ]; then
+                python3 - <<'PYWRAPPER'
+          from pathlib import Path
+
+          wrapper = Path("gradle/wrapper/gradle-wrapper.properties")
+          content = wrapper.read_text(encoding="utf-8") if wrapper.exists() else ""
+          distribution = r"distributionUrl=https\://services.gradle.org/distributions/gradle-9.6.0-bin.zip"
+          lines = [line for line in content.splitlines() if not line.startswith("distributionUrl=")]
+          lines.append(distribution)
+          wrapper.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PYWRAPPER
+              fi
+
+              bash gradlew "$2" --stacktrace
             else
               gradle "$2" --stacktrace
             fi
