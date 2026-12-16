@@ -195,8 +195,17 @@ jobs:
               [ -f gradle.properties ] || echo "android.useAndroidX=true" > gradle.properties
               run_gradle . assembleDebug ;;
             flutter)
-              [ -d android ] || flutter create --platforms=android .
+              # create any missing Android build files with the current Flutter templates
+              if [ ! -f android/settings.gradle ] && [ ! -f android/settings.gradle.kts ]; then
+                PKG=$(awk '/^name:/{print $2; exit}' pubspec.yaml)
+                ORG=com.example
+                [ ! -f .flutter-org ] || ORG=$(tr -d '[:space:]' < .flutter-org)
+                flutter create --platforms=android --project-name "$PKG" --org "$ORG" .
+              fi
               flutter pub get
+              if grep -q build_runner pubspec.yaml; then
+                dart run build_runner build --delete-conflicting-outputs
+              fi
               flutter build apk --debug ;;
             reactnative)
               node_install
