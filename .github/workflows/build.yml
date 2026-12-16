@@ -110,9 +110,20 @@ jobs:
         uses: actions/setup-node@v5
         with: { node-version: 22, package-manager-cache: false }
 
+      # Use the version in the project's flutter.version file, else latest stable
+      - name: Pick Flutter version
+        if: env.TYPE == 'flutter'
+        run: |
+          V=""
+          if [ -f "$PROJ/flutter.version" ]; then V=$(tr -d '[:space:]' < "$PROJ/flutter.version"); fi
+          echo "FLUTTER_VERSION=${V:-any}" >> "$GITHUB_ENV"
+          echo "Flutter version: ${V:-latest stable}" | tee -a "$GITHUB_STEP_SUMMARY"
+
       - if: env.TYPE == 'flutter'
         uses: subosito/flutter-action@v2
-        with: { channel: stable }
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
 
       - uses: gradle/actions/setup-gradle@v5
         with:
