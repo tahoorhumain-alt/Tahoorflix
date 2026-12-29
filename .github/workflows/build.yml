@@ -1,4 +1,4 @@
-name: Build APK
+name: Build APK / IPK
 
 on:
   push:
@@ -47,7 +47,7 @@ jobs:
           echo "Zips to build: $JSON"
           echo "zips=$JSON" >> "$GITHUB_OUTPUT"
 
-  # 2) Build one APK per zip
+  # 2) Build one APK (Android) or IPK (LG webOS) per zip
   build:
     needs: detect
     if: needs.detect.outputs.zips != '[]'
@@ -78,6 +78,7 @@ jobs:
           # shallowest folders first, so the project root wins over its android/ subfolder
           while read -r _ d; do
             if   [ -f "$d/pubspec.yaml" ]; then TYPE=flutter
+            elif has @webos-tools/cli || [ -f "$d/appinfo.json" ] || [ -f "$d/assets/appinfo.json" ]; then TYPE=webos
             elif has expo; then TYPE=expo
             elif has react-native; then TYPE=reactnative
             elif has @capacitor/core; then TYPE=capacitor
@@ -97,16 +98,20 @@ jobs:
             "") echo "::error::No supported project found in the zip"; exit 1 ;;
             godot|unity) echo "::error::$TYPE projects are not supported by this workflow"; exit 1 ;;
           esac
+          EXT=apk
+          [ "$TYPE" != webos ] || EXT=ipk
+          echo "EXT=$EXT" >> "$GITHUB_ENV"
           JAVA=17
           case "$TYPE" in capacitor|web) JAVA=21 ;; esac
           { echo "TYPE=$TYPE"; echo "PROJ=$PROJ"; echo "JAVA=$JAVA"; } >> "$GITHUB_ENV"
           echo "Detected $TYPE in $PROJ" | tee -a "$GITHUB_STEP_SUMMARY"
 
       # ---------- Tools (only what this project needs) ----------
-      - uses: actions/setup-java@v5
+      - if: env.TYPE != 'webos'
+        uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: '${{ env.JAVA }}' }
 
-      - if: contains(fromJSON('["expo","reactnative","capacitor","cordova","web"]'), env.TYPE)
+      - if: contains(fromJSON('["expo","reactnative","capacitor","cordova","web","webos"]'), env.TYPE)
         uses: actions/setup-node@v5
         with: { node-version: 22, package-manager-cache: false }
 
@@ -125,7 +130,8 @@ jobs:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
 
-      - uses: gradle/actions/setup-gradle@v5
+      - if: env.TYPE != 'webos'
+        uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: '9.6.0'
 
@@ -138,10 +144,11 @@ jobs:
         with: { dotnet-version: 10.0.x }
 
       - name: Accept Android licenses
+        if: env.TYPE != 'webos'
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
       # ---------- Build ----------
-      - name: Build APK
+      - name: Build package
         id: build
         run: |
           cat > "$RUNNER_TEMP/build.sh" <<'SCRIPT'
@@ -191,6 +198,25 @@ jobs:
           }
 
           case "$TYPE" in
+            webos)
+              if [ -f package.json ]; then
+                if [ -f pnpm-lock.yaml ]; then
+                  npm install -g pnpm@10
+                  pnpm install
+                  pnpm run --if-present build
+                else
+                  node_install
+                  npm run build --if-present
+                fi
+              fi
+              APPDIR=.
+              [ ! -f dist/appinfo.json ] || APPDIR=dist
+              [ -f "$APPDIR/appinfo.json" ] || { echo "error: no appinfo.json to package"; exit 1; }
+              if [ -x node_modules/.bin/ares-package ]; then
+                node_modules/.bin/ares-package -n "$APPDIR" -o .
+              else
+                npx --yes -p @webos-tools/cli ares-package "$APPDIR" -o .
+              fi ;;
             gradle)
               [ -f gradle.properties ] || echo "android.useAndroidX=true" > gradle.properties
               run_gradle . assembleDebug ;;
@@ -272,15 +298,16 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      - name: Prepare APK
+      - name: Prepare package
         run: |
-          # only APKs created by this build, never ones that were already inside the zip
-          APK=$(find "$SRC" "$RUNNER_TEMP/webapp" -name '*.apk' -newer "$RUNNER_TEMP/start" \
-                  -not -name '*unsigned*' -not -name '*androidTest*' 2>/dev/null \
+          # only files created by this build, never ones that were already inside the zip
+          DIRS=("$SRC"); [ ! -d "$RUNNER_TEMP/webapp" ] || DIRS+=("$RUNNER_TEMP/webapp")
+          OUT=$(find "${DIRS[@]}" -name "*.$EXT" -newer "$RUNNER_TEMP/start" -not -path '*/node_modules/*' \
+                  -not -name '*unsigned*' -not -name '*androidTest*' \
                 | awk '{ r = /Signed|universal/ ? 0 : 1; print r, $0 }' | sort | head -n1 | cut -d' ' -f2-)
-          [ -n "$APK" ] || { echo "::error::Build finished but no installable APK was found"; exit 1; }
-          cp "$APK" "$GITHUB_WORKSPACE/$TAG.apk"
-          ls -lh "$TAG.apk"
+          [ -n "$OUT" ] || { echo "::error::Build finished but no installable .$EXT was found"; exit 1; }
+          cp "$OUT" "$GITHUB_WORKSPACE/$TAG.$EXT"
+          ls -lh "$TAG.$EXT"
 
       # Same zip name again => that release is replaced. New zip name => new release.
       - name: Publish release
@@ -289,5 +316,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
-          gh release create "$TAG" "$TAG.apk" --target "$GITHUB_SHA" --title "$NAME" \
-            --notes "APK built from $NAME.zip ($TYPE), commit $GITHUB_SHA" --latest
+          gh release create "$TAG" "$TAG.$EXT" --target "$GITHUB_SHA" --title "$NAME" \
+            --notes "${EXT^^} built from $NAME.zip ($TYPE), commit $GITHUB_SHA" --latest
